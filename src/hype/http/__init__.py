@@ -2,6 +2,7 @@ import asyncio
 import warnings
 from contextlib import asynccontextmanager
 from typing import Annotated
+from uuid import UUID
 
 from docstring_parser import parse as parse_docstring
 from fastapi import APIRouter, FastAPI, File, Header, HTTPException, UploadFile
@@ -148,24 +149,33 @@ def create_fastapi_app(
     app.add_exception_handler(HTTPException, problem_exception_handler)
     app.add_exception_handler(RequestValidationError, problem_exception_handler)
 
-    @app.get("/tasks/{id}", include_in_schema=False)
-    def get_task(id: str) -> JSONResponse:
-        task = app.state.tasks.get(id)
-
-        if task is None:
+    def get_running_task(id: str) -> tuple[UUID, asyncio.Task]:
+        try:
+            uuid = UUID(id)
+        except ValueError:
             raise HTTPException(status_code=404, detail="Task not found") from None
 
-        return JSONResponse(status_code=200, content=task.to_dict())
+        task = app.state.tasks.get(uuid)
+        if task is None or task.done():
+            raise HTTPException(status_code=404, detail="Task not found") from None
+
+        return uuid, task
+
+    # These routes are async so that they run on the event loop that owns the tasks.
+    @app.get("/tasks/{id}", include_in_schema=False)
+    async def get_task(id: str) -> JSONResponse:
+        uuid, _ = get_running_task(id)
+        return JSONResponse(
+            status_code=200, content={"id": str(uuid), "status": "running"}
+        )
 
     @app.post("/tasks/{id}/cancel", include_in_schema=False)
-    def cancel_task(id: str) -> JSONResponse:
-        task = app.state.tasks.get(id)
-
-        if task is None:
-            raise HTTPException(status_code=404, detail="Task not found") from None
-
+    async def cancel_task(id: str) -> JSONResponse:
+        uuid, task = get_running_task(id)
         task.cancel()
-        return JSONResponse(status_code=200, content=task.to_dict())
+        return JSONResponse(
+            status_code=202, content={"id": str(uuid), "status": "cancelling"}
+        )
 
     @app.get("/openapi.json", include_in_schema=False)
     def get_openapi_schema() -> dict:
